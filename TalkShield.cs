@@ -12,6 +12,7 @@
 //    [카카오톡 베타 — KakaoTalkUI.exe, Qt Quick]
 //      1) 하단 광고 창(WebView2)을 빈 창 영역으로 만들어 보이지 않게 하고
 //      2) 메인 창의 보이는 영역을 광고 자리 위까지로 잘라 빈자리를 없앤다.
+//      3) 우측 하단에 따로 뜨는 광고 팝업은 창 영역을 비워 숨긴다.
 //    카카오톡이 꺼져 있으면 검사 주기를 자동으로 늦춰 자원을 아낀다.
 //
 //  빌드: build.bat (Windows 내장 csc.exe 사용, 추가 설치 불필요)
@@ -36,8 +37,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("영삼넷 (youngsam.net)")]
 [assembly: AssemblyProduct("TalkShield")]
 [assembly: AssemblyCopyright("© 2026 김영삼")]
-[assembly: AssemblyVersion("1.2.4.0")]
-[assembly: AssemblyFileVersion("1.2.4.0")]
+[assembly: AssemblyVersion("1.2.5.0")]
+[assembly: AssemblyFileVersion("1.2.5.0")]
 
 namespace TalkShield
 {
@@ -53,6 +54,9 @@ namespace TalkShield
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int    GetWindowText(IntPtr h, StringBuilder buf, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int    GetWindowTextLength(IntPtr h);
         [DllImport("user32.dll")]                            public static extern IntPtr GetParent(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool   SetProp(IntPtr h, string name, IntPtr value);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h, string name);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr RemoveProp(IntPtr h, string name);
         [DllImport("user32.dll")]                            public static extern uint   GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")]                            public static extern bool   GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")]                            public static extern bool   SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
@@ -74,6 +78,7 @@ namespace TalkShield
         [DllImport("user32.dll")]                            public static extern int    SetWindowRgn(IntPtr h, IntPtr rgn, bool redraw);
         [DllImport("user32.dll")]                            public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")]                            public static extern int    GetWindowRgnBox(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]                            public static extern int    GetWindowRgn(IntPtr h, IntPtr rgn);
         [DllImport("gdi32.dll")]                             public static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
         [DllImport("gdi32.dll")]                             public static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
         [DllImport("gdi32.dll")]                             public static extern bool   DeleteObject(IntPtr obj);
@@ -157,6 +162,7 @@ namespace TalkShield
 
         public const int  GWL_STYLE        = -16;
         public const int  WS_DLGFRAME      = 0x00400000;
+        public const int  WS_THICKFRAME    = 0x00040000;
         public const uint SWP_FRAMECHANGED = 0x0020;
 
         public const uint WM_CLOSE   = 0x0010;
@@ -793,6 +799,7 @@ namespace TalkShield
     //   3) 크기가 바뀔 때마다 Windows 테마 엔진이 메인 창 영역을 초기화하므로, 크기 조절 중과 최대화 중에는
     //      빈자리 위에 카카오톡 배경색 덮개(BottomCover)를 올려 흰 빈자리가 한 프레임도 비치지 않게 한다.
     //   광고가 사라지면(탭 전환·최소화 등) 메인 창은 원래 상태로 되돌린다.
+    //   4) 화면 우측 하단에 따로 뜨는 광고 팝업: 광고 웹뷰가 들어 있는 창만 창 영역을 비워 숨긴다 (메시지 알림은 그대로).
     internal sealed class BetaAdBlocker
     {
         private const string ProcessName       = "KakaoTalkUI.exe";
@@ -800,6 +807,7 @@ namespace TalkShield
         private const int    PassIntervalMs    = 250; // 정기 점검 주기 (변화는 이벤트로 즉시 처리)
         private const int    MinAdHeight       = 40;  // 하단 배너로 인정할 높이 범위(px, 96dpi 기준)
         private const int    MaxAdHeight       = 200;
+        private const int    MaxPopupSize      = 700; // 광고 팝업으로 인정할 최대 폭·높이(px, 96dpi 기준)
         private const int    CornerDiameter    = 16;  // Windows 11 둥근 모서리(반경 8px)
         private const int    UnclipGraceMs     = 400; // 광고가 사라진 뒤 원복까지 기다리는 시간
         private const int    CoverGraceMs      = 350; // 크기 변경이 멈춘 뒤 덮개를 유지하는 시간
@@ -820,6 +828,9 @@ namespace TalkShield
         private readonly List<IntPtr>    _children   = new List<IntPtr>(16);
 
         private readonly Dictionary<IntPtr, int> _adWindows = new Dictionary<IntPtr, int>(); // 투명 처리한 광고 창 → 원래 확장 스타일
+        private readonly Dictionary<IntPtr, IntPtr> _popupAds = new Dictionary<IntPtr, IntPtr>(); // 비워 둔 광고 팝업 → 원래 영역(없으면 0)
+        private bool _inPopup;
+        private int  _blockedByEvent; // 이벤트에서 처리한 광고 수 (다음 Tick 에 합산)
         private readonly HashSet<IntPtr> _adOwners   = new HashSet<IntPtr>(); // 광고가 확인된 메인 창
         private readonly Dictionary<IntPtr, int> _pendingAds = new Dictionary<IntPtr, int>(); // 잠정 감춘 배너 → 감춘 시각
         private readonly HashSet<IntPtr> _notAds     = new HashSet<IntPtr>(); // 확인 결과 광고가 아니었던 창
@@ -1028,7 +1039,9 @@ namespace TalkShield
         // 카카오톡이 광고 창을 새로 띄우거나 숨기면(탭 전환 등) 정기 점검을 기다리지 않고 바로 처리한다.
         private void OnShow(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time)
         {
-            if (_busy || idObject != Native.OBJID_WINDOW) return;
+            if (idObject != Native.OBJID_WINDOW) return;
+            PopupEvent(h);
+            if (_busy) return;
             // 소유 창(광고 등)이거나, 잘라 둔 메인 창이 트레이에서 다시 열릴 때(손잡이를 바로 되살린다)
             // 또는 미리 투명하게 해 둔 광고 창의 메인 창이 처음 보일 때 (광고 창이 메인 창보다 먼저 보이므로 이때 바로 자른다)
             if (Native.GetWindow(h, Native.GW_OWNER) == IntPtr.Zero && !_clipped.ContainsKey(h) && !OwnsAdWindow(h)) return;
@@ -1045,6 +1058,7 @@ namespace TalkShield
         private void OnLocationChange(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time)
         {
             if (idObject != Native.OBJID_WINDOW) return;
+            if (_popupAds.ContainsKey(h)) { PopupEvent(h); return; } // 카카오톡이 영역을 다시 정했으면 다시 비운다
             // 광고 창은 만들어진 뒤 스타일이 정해지면서(위치 변경 이벤트가 난다) 광고 창 모양이 된다 → 보이기 전에 투명하게.
             if (!_inPreHide && !Native.IsWindowVisible(h) && Native.GetWindow(h, Native.GW_OWNER) != IntPtr.Zero)
             {
@@ -1070,7 +1084,8 @@ namespace TalkShield
 
         public void Tick()
         {
-            BlockedThisTick = 0;
+            BlockedThisTick = _blockedByEvent;
+            _blockedByEvent = 0;
 
             RefreshPids();
             if (!KakaoRunning)
@@ -1104,7 +1119,7 @@ namespace TalkShield
                 Native.EnumWindows(_collectTop, IntPtr.Zero);
 
                 _wanted.Clear();
-                foreach (var h in _topWindows) ProcessCandidate(h);
+                foreach (var h in _topWindows) if (!ProcessPopup(h)) ProcessCandidate(h);
                 ApplyMainClips();
                 Prune();
             }
@@ -1122,6 +1137,7 @@ namespace TalkShield
             try
             {
                 foreach (var kv in _adWindows) if (Native.IsWindow(kv.Key)) Native.SetWindowLong(kv.Key, Native.GWL_EXSTYLE, kv.Value);
+                foreach (var h in new List<IntPtr>(_popupAds.Keys)) if (Native.IsWindow(h)) RestorePopup(h);
                 foreach (var h in new List<IntPtr>(_clipped.Keys)) if (Native.IsWindow(h)) UnclipMain(h);
             }
             finally
@@ -1283,6 +1299,35 @@ namespace TalkShield
         // 하단 배너 모양: 활성화되지 않는 팝업, 폭이 메인 창의 보이는 폭과 같고 높이가 배너 범위
         private bool LooksLikeBanner(IntPtr h, IntPtr owner)
         {
+            return HasBannerShape(h, owner) || IsTitledBanner(h, owner);
+        }
+
+        // 모양이 조금 달라도(폭·높이·위치·확장 스타일) 광고 플랫폼 제목의 웹뷰가 들어 있고 메인 창 아래쪽에 가로로 깔려 있으면 배너다.
+        // 이런 배너를 놓치거나 팝업으로 처리하면 광고만 사라지고 빈자리가 남는다.
+        private bool IsTitledBanner(IntPtr h, IntPtr owner)
+        {
+            Native.RECT ad, win;
+            if (!Native.GetWindowRect(h, out ad) || !Native.GetWindowRect(owner, out win)) return false;
+            float scale = Scale(owner);
+            int f = FrameThickness(owner), slack = (int)(24 * scale);
+            int height = ad.Bottom - ad.Top, contentW = win.Right - win.Left - 2 * f, contentH = win.Bottom - win.Top - 2 * f;
+            if (height < MinAdHeight * scale || height > contentH / 2) return false;
+            if (ad.Left < win.Left || ad.Right > win.Right || (ad.Right - ad.Left) < contentW * 0.6) return false;
+            if (Math.Abs(ad.Bottom - (win.Bottom - f)) > slack) return false;
+            return HasAdPlatformWebView(h);
+        }
+
+        private bool HasAdPlatformWebView(IntPtr h)
+        {
+            _children.Clear();
+            Native.EnumChildWindows(h, _collectChild, IntPtr.Zero);
+            foreach (var c in _children)
+                if (Native.ClassIs(c, "Chrome_WidgetWin_1") && IsAdPlatformTitle(Native.WindowText(c))) return true;
+            return false;
+        }
+
+        private bool HasBannerShape(IntPtr h, IntPtr owner)
+        {
             if ((Native.GetWindowLong(h, Native.GWL_EXSTYLE) & Native.WS_EX_NOACTIVATE) == 0) return false;
 
             Native.RECT ad, win;
@@ -1304,6 +1349,84 @@ namespace TalkShield
             return Math.Abs(ad.Bottom - (win.Bottom - f)) <= 2 && Math.Abs(ad.Left - (win.Left + f)) <= 2;
         }
 
+        // 카카오 광고 플랫폼이 광고 페이지에 붙이는 제목 (새 카카오톡에서 확인된 것: "MOMENT 광고", "AdFit NAS Advertisement")
+        private static bool IsAdPlatformTitle(string t)
+        {
+            return string.Equals(t, "MOMENT 광고", StringComparison.OrdinalIgnoreCase) || t.StartsWith("AdFit", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 화면 구석에 따로 뜨는 광고 팝업. 새 메시지 알림도 비슷한 자리에 뜨므로 위치나 크기로는 판단하지 않고,
+        // 창 안에 광고 플랫폼 제목의 웹뷰가 있을 때만 광고로 본다.
+        // 이 창은 서서히 나타나는 효과로 카카오톡이 투명도를 계속 다시 설정하므로(실측 26.11) 배너처럼 투명하게 할 수 없다.
+        // 보이는 영역(region)을 비워 보이지도 클릭되지도 않게 하고, 닫지는 않는다. 닫히는 것은 카카오톡에 맡긴다.
+        // 카카오톡이 같은 창을 다른 내용으로 다시 쓰면 바로 되돌린다. 광고 팝업이면 true.
+        private const string PopupProp = "TalkShield.HiddenPopup"; // 비정상 종료 뒤에도 비워 둔 창인지 알기 위한 표시
+
+        private bool ProcessPopup(IntPtr h)
+        {
+            if (_adWindows.ContainsKey(h) || _clipped.ContainsKey(h)) return false;
+            bool known = _popupAds.ContainsKey(h);
+            if (!Native.IsWindowVisible(h)) return known;
+            if (!IsAdPopup(h))
+            {
+                if (known || Native.GetProp(h, PopupProp) != IntPtr.Zero) RestorePopup(h);
+                return false;
+            }
+            if (!known)
+            {
+                IntPtr saved = Native.CreateRectRgn(0, 0, 0, 0);
+                if (Native.GetWindowRgn(h, saved) <= Native.NULLREGION) // 원래 영역이 없거나 이전 실행이 비워 둔 상태
+                {
+                    Native.DeleteObject(saved);
+                    saved = IntPtr.Zero;
+                }
+                _popupAds[h] = saved;
+                Native.SetProp(h, PopupProp, new IntPtr(1));
+                _blockedByEvent++;
+            }
+            EmptyPopup(h);
+            return true;
+        }
+
+        private static void EmptyPopup(IntPtr h)
+        {
+            Native.RECT box;
+            if (Native.GetWindowRgnBox(h, out box) != Native.NULLREGION) Native.SetRegion(h, Native.CreateRectRgn(0, 0, 0, 0));
+        }
+
+        private void RestorePopup(IntPtr h)
+        {
+            IntPtr saved;
+            _popupAds.TryGetValue(h, out saved);
+            _popupAds.Remove(h);
+            Native.RECT box;
+            if (Native.GetWindowRgnBox(h, out box) == Native.NULLREGION) Native.SetRegion(h, saved); // 카카오톡이 이미 새로 정했으면 그대로 둔다
+            else if (saved != IntPtr.Zero) Native.DeleteObject(saved);
+            Native.RemoveProp(h, PopupProp);
+        }
+
+        // 팝업은 뜨는 순간 처리해야 비치지 않는다. 다른 처리 중에도(카카오톡 응답 대기 중) 바로 처리한다.
+        private void PopupEvent(IntPtr h)
+        {
+            if (_inPopup || !Native.IsWindowVisible(h) || !IsKakaoWindow(h)) return;
+            _inPopup = true;
+            IntPtr oldCtx = EnterDpiAware();
+            try { ProcessPopup(h); }
+            catch { }
+            finally { LeaveDpiAware(oldCtx); _inPopup = false; }
+        }
+
+        private bool IsAdPopup(IntPtr h)
+        {
+            if (!IsQtWindow(h) || (Native.GetWindowLong(h, Native.GWL_STYLE) & Native.WS_THICKFRAME) != 0) return false; // 크기 조절되는 창은 일반 창
+            Native.RECT r;
+            float scale = Scale(h);
+            if (!Native.GetWindowRect(h, out r) || r.Right - r.Left > MaxPopupSize * scale || r.Bottom - r.Top > MaxPopupSize * scale) return false;
+            IntPtr owner = Native.GetWindow(h, Native.GW_OWNER);
+            if (owner != IntPtr.Zero && LooksLikeBanner(h, owner)) return false; // 하단 배너는 ProcessCandidate 가 처리한다
+            return HasAdPlatformWebView(h);
+        }
+
         // 배너 안의 WebView2: 0 = 없음, 1 = 있지만 제목으로는 광고인지 모름, 2 = 광고 제목.
         // 제목은 광고 페이지가 정하므로 PC·언어·광고 상품에 따라 "MOMENT 광고" 가 아닐 수 있다.
         private int AdWebView(IntPtr h)
@@ -1316,7 +1439,8 @@ namespace TalkShield
                 IntPtr c = _children[i];
                 if (Native.ClassName(c) != "Chrome_WidgetWin_1") continue;
                 string t = Native.WindowText(c);
-                if (t.IndexOf("광고", StringComparison.Ordinal) >= 0 || t.IndexOf("MOMENT", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                if (IsAdPlatformTitle(t) ||
+                    t.IndexOf("광고", StringComparison.Ordinal) >= 0 || t.IndexOf("MOMENT", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     t.IndexOf("広告", StringComparison.Ordinal) >= 0 || t.IndexOf("广告", StringComparison.Ordinal) >= 0)
                     return 2;
                 found = 1;
@@ -1412,6 +1536,7 @@ namespace TalkShield
             // 처음 자를 때는 테두리 스타일을 바꾸기 전에 먼저 잘라 둔다. 스타일 변경은 카카오톡의 응답을 여러 번 기다리므로,
             // 막 실행돼 바쁜 카카오톡에서는 0.5초 넘게 걸려 그동안 광고 자리와 테두리가 보인다. 스타일은 다음 점검에서 바꾼다.
             if (_clipped.ContainsKey(main)) UpdateFrameStyle(main, ref win, adHeight);
+            else RecallShift(main);
 
             int f      = FrameThickness(main);
             int w      = win.Right - win.Left;
@@ -1444,8 +1569,15 @@ namespace TalkShield
 
             int key = (right << 16) ^ (bottom << 4) ^ top;
             int cur;
-            bool same = _clipped.TryGetValue(main, out cur) && cur == key;
             Native.RECT box;
+            // 이전 실행이 잘라 둔 영역이 그대로면 처음 자르는 것이 아니므로 덮개도 필요 없다.
+            if (first && _frameShift.ContainsKey(main) && Native.GetWindowRgnBox(main, out box) > Native.NULLREGION &&
+                Math.Abs(box.Right - right) <= 1 && Math.Abs(box.Bottom - bottom) <= 1 && Math.Abs(box.Top - top) <= 1)
+            {
+                _settling.Remove(main);
+                _clipped[main] = key;
+            }
+            bool same = _clipped.TryGetValue(main, out cur) && cur == key;
             bool applied = same && Native.GetWindowRgnBox(main, out box) > Native.NULLREGION &&
                            Math.Abs(box.Right - right) <= 1 && Math.Abs(box.Bottom - bottom) <= 1 && Math.Abs(box.Top - top) <= 1;
             // 잘라내기가 실제로 적용됐으면 덮개를 내린다 (그 뒤로 덮개가 남으면 잘린 자리까지 창이 늘어나 보인다)
@@ -1503,6 +1635,28 @@ namespace TalkShield
         // 내용이 화면의 같은 자리·같은 크기에 있게 한다. (카카오톡은 테두리를 뺀 내용 영역 기준으로 위치를 저장하므로
         // 이 상태로 종료돼도 다음 실행 위치가 밀리지 않는다 — 실측 확인)
         // 최대화 중에는 스타일이 없으면 작업 표시줄까지 덮으므로 원래 스타일로 둔다.
+        //
+        // 위로 늘린 만큼(보정 px)을 카카오톡 창에 표시해 둔다. TalkShield 가 강제 종료됐다 다시 켜져도 이미 보정한 창인지 알 수 있어야
+        // 한다. 모르면 최대화 중에 다시 켜졌을 때 한 번 더 보정해, 최대화를 풀 때마다 창이 위로 밀리며 커진다 (실측: 매번 8px).
+        // 표시는 창이 닫히면 저절로 사라진다.
+        private const string ShiftProp = "TalkShield.FrameShift";
+
+        private void RecallShift(IntPtr main)
+        {
+            if (_frameShift.ContainsKey(main) || _placementShift.ContainsKey(main)) return;
+            int shift = Native.GetProp(main, ShiftProp).ToInt32();
+            if (shift <= 0 || shift > 30 * Scale(main)) return;
+            if ((Native.GetWindowLong(main, Native.GWL_STYLE) & Native.WS_DLGFRAME) != 0) _placementShift[main] = shift;
+            // 스타일이 빠진 채 최대화돼 있으면(꺼져 있는 동안 최대화함) 작업 표시줄까지 덮고 있다 → UpdateFrameStyle 이 되돌린다.
+            else if (Native.IsZoomed(main)) _frameShift[main] = shift;
+            // 스타일을 빼고 잘라 둔 상태 그대로 남아 있으면 이어받는다. 스타일을 되돌렸다 다시 빼면 그동안 하단에 덮개가 보인다.
+            else if (!Native.IsIconic(main))
+            {
+                _frameShift[main] = shift;
+                _clientTop[main]  = ClientTop(main);
+            }
+        }
+
         private void UpdateFrameStyle(IntPtr main, ref Native.RECT win, int adHeight)
         {
             if (Native.IsZoomed(main))
@@ -1559,6 +1713,7 @@ namespace TalkShield
                 return;
             }
             _frameShift[main] = shift;
+            Native.SetProp(main, ShiftProp, new IntPtr(shift));
             _clientTop[main] = ClientTop(main); // 위쪽 테두리 띠 전체(마지막 1px 줄 포함)를 가리고 내용부터 보인다
             if (compensate)
             {
@@ -1601,7 +1756,11 @@ namespace TalkShield
             _clientTop[main]  = before + shift;
             PresetRegion(main, shift, adHeight);
             MoveTopEdge(main, -shift);
-            if (ClientTop(main) == before + shift) return true;
+            if (ClientTop(main) == before + shift)
+            {
+                Native.SetProp(main, ShiftProp, new IntPtr(shift));
+                return true;
+            }
 
             // 테두리 계산이 예상과 다르면 되돌리고 예전 방식으로 처리한다.
             _frameShift.Remove(main);
@@ -1690,7 +1849,11 @@ namespace TalkShield
             _clientTop.Remove(main);
             SetStyle(main, Native.GetWindowLong(main, Native.GWL_STYLE) | Native.WS_DLGFRAME);
             if (Native.IsZoomed(main) || Native.IsIconic(main)) _placementShift[main] = shift;
-            else if (moveBack) MoveTopEdge(main, shift);
+            else if (moveBack)
+            {
+                MoveTopEdge(main, shift);
+                Native.RemoveProp(main, ShiftProp);
+            }
         }
 
         // 표준 최대화 크기 = 모니터 작업 영역 + 사방 크기 조절 테두리 두께
@@ -1715,6 +1878,7 @@ namespace TalkShield
             int shift;
             if (!_placementShift.TryGetValue(main, out shift)) return;
             _placementShift.Remove(main);
+            Native.RemoveProp(main, ShiftProp);
             var wp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
             if (!Native.GetWindowPlacement(main, ref wp)) return;
             wp.rcNormalPosition.Top += shift;
@@ -2165,12 +2329,22 @@ namespace TalkShield
             Native.SetLayeredWindowAttributes(h, 0, 0, Native.LWA_ALPHA);
         }
 
+        private void ForgetPopup(IntPtr h)
+        {
+            if (_popupAds[h] != IntPtr.Zero) Native.DeleteObject(_popupAds[h]);
+            _popupAds.Remove(h);
+        }
+
         private void Prune()
         {
             var dead = _scratch;
             dead.Clear();
             foreach (var h in _adWindows.Keys) if (!Native.IsWindow(h)) dead.Add(h);
             foreach (var h in dead) _adWindows.Remove(h);
+
+            dead.Clear();
+            foreach (var h in _popupAds.Keys) if (!Native.IsWindow(h)) dead.Add(h);
+            foreach (var h in dead) ForgetPopup(h);
 
             dead.Clear();
             foreach (var h in _adOwners) if (!Native.IsWindow(h)) dead.Add(h);
@@ -2216,6 +2390,7 @@ namespace TalkShield
             _adHeight.Clear();
             _adOf.Clear();
             _adWindows.Clear();
+            foreach (var h in new List<IntPtr>(_popupAds.Keys)) ForgetPopup(h);
             _adOwners.Clear();
             _pendingAds.Clear();
             _notAds.Clear();
@@ -3201,7 +3376,7 @@ namespace TalkShield
 
     internal sealed class TrayApp : ApplicationContext
     {
-        public const string Version        = "1.2.4";
+        public const string Version        = "1.2.5";
         public const string InfoUrl        = "https://youngsam.net/programs";
         public const string ShowSignalName = "TalkShield_ShowIcon";
 
